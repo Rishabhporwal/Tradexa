@@ -205,7 +205,7 @@ services:
       - PORT=8008
       - SERVICE_HOST=userdata
       - REGISTRY_URL=http://registry:8010
-      - SERVICES_JSON={"verdict":"http://verdict:8003","registry":"http://registry:8010"}
+      - SERVICES_JSON={"verdict":"http://verdict:8003","market-data":"http://market-data:8001","registry":"http://registry:8010"}
     depends_on:
       registry: { condition: service_healthy }
       verdict: { condition: service_healthy }

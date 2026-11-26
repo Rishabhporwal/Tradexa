@@ -28,11 +28,13 @@
  * NEXT_PUBLIC_CHART_ENGINE=svg (switch lives in src/app/page.tsx).
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, RefreshCw } from 'lucide-react';
+import { ArrowDown, ArrowUp, RefreshCw, Sparkles, X } from 'lucide-react';
 import type { IndicatorHandle, Vela as VelaInstance } from '@luxalgo/vela';
 import { Candle, StockQuote, TechnicalSummary } from '@/types';
 import { computeVolumeProfile, toVelaBars } from './velaData';
 import { getTradexaTheme } from './velaTheme';
+import { addAiIndicatorToChart, type AiIndicatorHandle } from './aiIndicatorPlugin';
+import type { AiIndicatorMeta } from '@/lib/aiIndicatorWorker';
 
 const TIMEFRAMES = ['1d', '5d', '1mo', '6mo', '1y', '5y'] as const;
 type Timeframe = (typeof TIMEFRAMES)[number];
@@ -103,9 +105,12 @@ interface StockChartProps {
   symbol: string;
   quote?: StockQuote | null;
   onRefresh?: () => void;
+  /** AI-generated indicator awaiting (or already on) the chart — explicit "Add to chart" only. */
+  aiIndicator?: AiIndicatorMeta | null;
+  onAiIndicatorError?: (message: string) => void;
 }
 
-export function VelaChart({ symbol, quote, onRefresh }: StockChartProps) {
+export function VelaChart({ symbol, quote, onRefresh, aiIndicator, onAiIndicatorError }: StockChartProps) {
   const [timeframe, setTimeframe] = useState<Timeframe>(DEFAULT_STATE.timeframe);
   const [chartType, setChartType] = useState<'candles' | 'line'>(DEFAULT_STATE.chartType);
   const [showSMA20, setShowSMA20] = useState(DEFAULT_STATE.showSMA20);
@@ -121,6 +126,11 @@ export function VelaChart({ symbol, quote, onRefresh }: StockChartProps) {
   const [loading, setLoading] = useState(true);
   const [chartError, setChartError] = useState<string | null>(null);
   const [chartVersion, setChartVersion] = useState(0);
+  // AI indicator lifecycle: one plugin instance at a time, attached only after
+  // an explicit "Add to chart" click (aiIndicator identity change = attach).
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiActive, setAiActive] = useState(false);
+  const aiHandleRef = useRef<AiIndicatorHandle | null>(null);
   // true once the persisted state has been read and applied — the save effect
   // stays gated on this so a mount-time save (default state) can never clobber
   // what the restore effect is about to apply.
@@ -315,6 +325,42 @@ export function VelaChart({ symbol, quote, onRefresh }: StockChartProps) {
     subIndicator,
     showProfile,
   ]);
+
+  // ---- AI indicator: attach on explicit add, re-attach when the chart is
+  // recreated (candles/chartType change bumps chartVersion), dispose on unmount.
+  useEffect(() => {
+    if (!aiIndicator) return;
+    let cancelled = false;
+    setAiError(null);
+    setAiActive(false);
+    const chart = chartRef.current;
+    if (!chart) return;
+    (async () => {
+      try {
+        const added = await addAiIndicatorToChart(chart, aiIndicator, (msg) => {
+          // Worker failure / watchdog kill mid-life: drop the plot, surface why.
+          if (cancelled) return;
+          setAiError(msg);
+          setAiActive(false);
+          try { aiHandleRef.current?.dispose(); } catch { /* already gone */ }
+          aiHandleRef.current = null;
+        });
+        if (cancelled) {
+          added.dispose();
+          return;
+        }
+        aiHandleRef.current = added;
+        setAiActive(true);
+      } catch (err) {
+        if (!cancelled) setAiError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      try { aiHandleRef.current?.dispose(); } catch { /* already gone */ }
+      aiHandleRef.current = null;
+    };
+  }, [aiIndicator, chartVersion]);
 
   // ---- Right-edge volume-profile levels (POC / VAH / VAL) from loaded candles ----
   const profile = useMemo(
@@ -559,6 +605,19 @@ export function VelaChart({ symbol, quote, onRefresh }: StockChartProps) {
             <span className="text-muted">
               Vol: <strong className="text-muted">{(lastCandle.volume / 1e6).toFixed(2)}M</strong>
             </span>
+          </div>
+        )}
+
+        {/* AI indicator status banner — honest failure reasons, explicit dismissal */}
+        {aiError && (
+          <div className="flex items-start gap-2 mb-2 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-700">
+            <Sparkles className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span className="flex-1">
+              <strong>AI indicator not on the chart:</strong> {aiError}
+            </span>
+            <button onClick={() => setAiError(null)} title="Dismiss" className="text-amber-600 hover:text-amber-800">
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 

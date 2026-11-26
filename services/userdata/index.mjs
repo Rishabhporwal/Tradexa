@@ -20,6 +20,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { startService, loadEnvLocal, httpClient, logger } from '../shared/lib.mjs';
+import {
+  SCRIPT_IDENTIFIERS, validateScriptExpression, dryRunScriptExpression,
+  buildScriptContext, evaluateScriptExpression,
+} from './script-condition.mjs';
 
 loadEnvLocal();
 const log = logger('svc-userdata');
@@ -103,6 +107,23 @@ db.exec(`
 ensureColumn('watchlist', 'notify_tradable', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('watchlist', 'tradable_notified', 'INTEGER NOT NULL DEFAULT 0');
 
+// ---- Script-condition alerts (kind='script') ---------------------------------
+// One row per saved condition. `fired` is the became_tradable-style dedupe:
+// 1 = we alerted while the condition was true; it resets to 0 the first cycle
+// the condition evaluates false, so the next false→true crossing fires again.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS script_alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id   TEXT NOT NULL,
+    symbol      TEXT NOT NULL,
+    expression  TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    fired       INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_script_alerts_client ON script_alerts (client_id);
+  CREATE INDEX IF NOT EXISTS idx_script_alerts_symbol ON script_alerts (symbol);
+`);
+
 // ---- Identity ---------------------------------------------------------------
 function clientIdFor(req) {
   const v = req.headers['x-client-id'];
@@ -160,6 +181,25 @@ const historyFor = db.prepare(`
   SELECT action, confidence, price, checked_at AS checkedAt
   FROM verdict_history WHERE symbol = ? ORDER BY checked_at ASC LIMIT 500
 `);
+
+// ---- Script-condition alerts: statements ------------------------------------
+const insertScriptAlert = db.prepare(
+  'INSERT INTO script_alerts (client_id, symbol, expression, created_at, fired) VALUES (?, ?, ?, ?, 0)'
+);
+const listScriptAlerts = db.prepare(
+  'SELECT id, symbol, expression, created_at AS createdAt, fired FROM script_alerts WHERE client_id = ? ORDER BY created_at DESC, id DESC LIMIT 100'
+);
+const deleteScriptAlert = db.prepare('DELETE FROM script_alerts WHERE id = ? AND client_id = ?');
+const allScriptAlerts = db.prepare('SELECT id, client_id, symbol, expression, fired FROM script_alerts');
+const distinctScriptSymbols = db.prepare('SELECT DISTINCT symbol FROM script_alerts');
+const markScriptFired = db.prepare('UPDATE script_alerts SET fired = 1 WHERE id = ?');
+const clearScriptFired = db.prepare('UPDATE script_alerts SET fired = 0 WHERE id = ?');
+const MAX_SCRIPT_ALERTS = 20;
+
+function scriptAlertRow(r) {
+  return { id: r.id, symbol: r.symbol, expression: r.expression, createdAt: r.createdAt, fired: !!r.fired };
+}
+
 
 /** Shape a watchlist row the way the API contract wants (with last verdict). */
 function watchlistResponse(clientId) {
@@ -327,11 +367,81 @@ async function runCheckCycle(reason = 'scheduled') {
         log.warn({ span: 'userdata.check', msg: `check failed for ${symbol}: ${err.message}`, symbol, error: err.message });
       }
     }
+    // Script-condition alerts run after (and independently of) the verdict
+    // pass — one candles fetch per distinct script-alert symbol per cycle.
+    try {
+      await runScriptAlertCycle(cycleLog, new Map());
+    } catch (err) {
+      cycleLog.failed += 1;
+      log.warn({ span: 'userdata.script', msg: `script alert cycle failed: ${err.message}` });
+    }
     log.info({ span: 'userdata.check', msg: `check cycle (${reason}) done`, ...cycleLog });
     return { skipped: false, ...cycleLog };
   } finally {
     checking = false;
   }
+}
+
+// ---- Script-condition alert evaluation (kind='script') -----------------------
+// Runs once per cycle, independent of the verdict pass: a verdict fetch
+// failure must never block script alerts. Candles are fetched once per symbol
+// per cycle and shared by every script alert on that symbol. Dedupe follows
+// the became_tradable pattern: fire once while the condition is true, reset
+// when it goes false so the next false→true crossing fires again.
+async function runScriptAlertCycle(cycleLog, candlesCache) {
+  const rows = allScriptAlerts.all();
+  if (!rows.length) return;
+  const symbols = [...new Set(rows.map((r) => r.symbol))];
+  cycleLog.scriptAlerts = rows.length;
+  const webhookPayloads = [];
+  for (const symbol of symbols) {
+    try {
+      let candles = candlesCache.get(symbol);
+      if (!candles) {
+        const base = resolveServiceUrl('market-data');
+        if (!base) throw new Error('no market-data service in SERVICES_JSON');
+        const res = await httpClient.fetch(
+          `${base}/candles/${encodeURIComponent(symbol)}?timeframe=1y&interval=1d`,
+          { span: 'userdata.script.candles', timeoutMs: 20_000, log }
+        );
+        if (!res.ok) throw new Error(`candles request failed (${res.status})`);
+        candles = res.json?.candles || [];
+        candlesCache.set(symbol, candles);
+      }
+      if (!Array.isArray(candles) || candles.length < 22) throw new Error('not enough candle history');
+      const ctx = buildScriptContext(candles);
+      for (const r of rows.filter((x) => x.symbol === symbol)) {
+        const run = evaluateScriptExpression(r.expression, ctx);
+        if (!run.ok) {
+          // A condition that no longer evaluates (corrupt row, vm edge case)
+          // is logged and skipped — never crashes the cycle, never fires.
+          cycleLog.scriptFailed = (cycleLog.scriptFailed || 0) + 1;
+          log.warn({ span: 'userdata.script', msg: `script alert ${r.id} failed: ${run.error}`, symbol });
+          continue;
+        }
+        if (run.value && !r.fired) {
+          const ids = validateScriptExpression(r.expression).identifiers || [];
+          const vals = ids.map((id) => `${id}=${ctx[id] != null ? Number(ctx[id].toFixed ? ctx[id].toFixed(4) : ctx[id]) : 'n/a'}`).join(', ');
+          const text = `🟠 ${symbol} script condition met — ${r.expression} (${vals})`;
+          insertAlertKind.run({
+            client_id: r.client_id, symbol, kind: 'script',
+            from_action: 'script condition', to_action: `${r.expression} — triggered with ${vals}`,
+            confidence: null, price: ctx.close, created_at: Date.now(),
+          });
+          markScriptFired.run(r.id);
+          webhookPayloads.push({ symbol, text });
+          cycleLog.alerts += 1;
+          cycleLog.scriptFired = (cycleLog.scriptFired || 0) + 1;
+        } else if (!run.value && r.fired) {
+          clearScriptFired.run(r.id); // condition went false → re-arm
+        }
+      }
+    } catch (err) {
+      cycleLog.scriptFailed = (cycleLog.scriptFailed || 0) + 1;
+      log.warn({ span: 'userdata.script', msg: `script alerts failed for ${symbol}: ${err.message}`, symbol });
+    }
+  }
+  if (webhookPayloads.length) deliverWebhook(webhookPayloads);
 }
 
 // ---- HTTP surface -----------------------------------------------------------
@@ -402,6 +512,69 @@ app.post('/alerts/seen', async (req) => {
   const alerts = listAlerts.all(clientId, 0).map(alertRow);
   return { updated, alerts, unseenCount: countUnseen.get(clientId).n };
 });
+
+// ---- Script-condition alert CRUD (kind='script') ------------------------------
+// POST /alerts/script {symbol, expression} — the save-time gate runs the full
+// dry-run (whitelist → syntax → vm compile → real-candles evaluation) BEFORE
+// anything is stored; a condition that can't be evaluated is rejected with the
+// exact reason. GET lists the client's script alerts, DELETE /:id removes one.
+app.get('/alerts/script', async (req) => {
+  const clientId = clientIdFor(req);
+  return { scriptAlerts: listScriptAlerts.all(clientId).map(scriptAlertRow) };
+});
+
+app.post('/alerts/script', async (req, reply) => {
+  const clientId = clientIdFor(req);
+  const symbol = cleanSymbol(req.body?.symbol);
+  const rawExpression = req.body?.expression;
+  if (typeof rawExpression !== 'string' || !rawExpression.trim()) {
+    return reply.status(400).send({ error: 'body.expression (string) is required' });
+  }
+  const count = db.prepare('SELECT COUNT(*) AS n FROM script_alerts WHERE client_id = ?').get(clientId).n;
+  if (count >= MAX_SCRIPT_ALERTS) {
+    return reply.status(400).send({ error: `script alert limit reached (${MAX_SCRIPT_ALERTS}) — delete one first` });
+  }
+  // 1. Static gate: whitelist/length/function-call ban.
+  const gate = validateScriptExpression(rawExpression);
+  if (!gate.ok) return reply.status(400).send({ error: gate.error });
+  // 2. Dry-run against the symbol's latest candles — proves it compiles AND
+  //    evaluates; the response reports the values it would have seen.
+  let candles = [];
+  try {
+    const base = resolveServiceUrl('market-data');
+    if (!base) throw new Error('no market-data service in SERVICES_JSON');
+    const res = await httpClient.fetch(
+      `${base}/candles/${encodeURIComponent(symbol)}?timeframe=1y&interval=1d`,
+      { span: 'userdata.script.candles', timeoutMs: 20_000, log }
+    );
+    if (!res.ok) throw new Error(`candles request failed (${res.status})`);
+    candles = res.json?.candles || [];
+  } catch (err) {
+    return reply.status(502).send({ error: `dry-run failed: could not load candles for ${symbol} — ${err.message}` });
+  }
+  if (!Array.isArray(candles) || candles.length < 22) {
+    return reply.status(400).send({ error: `not enough candle history for ${symbol} to evaluate indicators` });
+  }
+  const dry = dryRunScriptExpression(rawExpression, candles);
+  if (!dry.ok) return reply.status(400).send({ error: `expression rejected: ${dry.error}` });
+  insertScriptAlert.run(clientId, symbol, rawExpression.trim(), Date.now());
+  log.info({ span: 'userdata.script', msg: `script alert saved`, client_id: clientId, symbol, expression: rawExpression.trim() });
+  return {
+    saved: true,
+    dryRun: { value: dry.value, identifiers: dry.identifiers, incomplete: dry.incomplete || null },
+    scriptAlerts: listScriptAlerts.all(clientId).map(scriptAlertRow),
+  };
+});
+
+app.delete('/alerts/script/:id', async (req, reply) => {
+  const clientId = clientIdFor(req);
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return reply.status(400).send({ error: 'invalid alert id' });
+  const removed = deleteScriptAlert.run(id, clientId).changes;
+  if (!removed) return reply.status(404).send({ error: 'no such script alert for this client' });
+  return { scriptAlerts: listScriptAlerts.all(clientId).map(scriptAlertRow) };
+});
+
 
 // Optional push delivery: when ALERT_WEBHOOK_URL is set, POST alert payloads
 // there (Discord/Slack-compatible shape). Fire-and-forget; failures logged only.

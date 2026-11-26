@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { startService, loadEnvLocal, httpClient, logger } from '../shared/lib.mjs';
 import { resolveService } from '../shared/discovery.mjs';
 import { getTechnicalSummary } from '../shared/technical.mjs';
+import { runIndicatorDryRun } from './indicator-sandbox.mjs';
 
 loadEnvLocal();
 
@@ -594,6 +595,119 @@ app.post('/filing-qa', async (req, reply) => {
     })),
     filing: { form: ctx.form, filedAt: ctx.filedAt, url: ctx.filingUrl },
   };
+});
+
+// ---- AI-written chart indicators (POST /generate-indicator) -------------------
+// Plain-English description → OpenRouter → a single JS arrow function
+// (candles) => points[] → static gate + node:vm dry-run against ~300 canned
+// candles → returned to the client ONLY if the gate passes. Body:
+//   {description}                      → generate (OpenRouter, needs a key)
+//   {code}                             → validate-only passthrough (fix loop /
+//                                        tests use the exact same gate)
+// Failures return {ok:false, stage, error, code?} with HTTP 200 on purpose —
+// the UI renders the honest failure reason and offers "Copy for AI"; only
+// missing/invalid INPUT is a 4xx.
+app.post('/generate-indicator', async (req, reply) => {
+  const b = req.body || {};
+  const description = String(b.description || '').trim();
+  const passthroughCode = typeof b.code === 'string' ? b.code : null;
+  if (!description && !passthroughCode) {
+    return reply.status(400).send({ error: 'body.description (string) is required' });
+  }
+
+  // Validate-only path: same gate the generated code goes through.
+  if (passthroughCode) {
+    const dry = runIndicatorDryRun(passthroughCode);
+    if (!dry.ok) return reply.send({ ok: false, stage: dry.stage, error: dry.error, code: passthroughCode });
+    return reply.send({ ok: true, dryRun: { points: dry.points, ms: dry.ms } });
+  }
+
+  if (description.length > 500) {
+    return reply.status(400).send({ error: 'description too long (max 500 chars)' });
+  }
+
+  const apiKey = b.apiKey || process.env.OPENROUTER_API_KEY;
+  if (!apiKey) {
+    return reply.status(503).send({ error: 'no OPENROUTER_API_KEY configured — indicator generation needs an LLM' });
+  }
+
+  const system = [
+    'You write chart-indicator functions for a stock research platform.',
+    'Answer with ONLY a JSON object (no markdown fences, no commentary) with exactly these keys:',
+    '{"description": "<one-line plain-English description of what the indicator shows>",',
+    ' "pane": "overlay" | "separate",',
+    ' "style": {"kind": "line" | "circles" | "histogram", "color": "#rrggbb"},',
+    ' "code": "<a single JavaScript arrow function expression>"}',
+    'The code is one arrow function: (candles) => points[] where:',
+    '- candles is an array of {time, open, high, low, close, volume}; time is a "YYYY-MM-DD" string.',
+    '- points is an array with ONE entry per candle: {time: <same time string>, value: <number|null>, color?: <css color>}.',
+    '  value null means "nothing plotted on this bar" (e.g. warm-up periods). An optional color per point is allowed.',
+    'Rules for the code — violations make the result useless:',
+    '- PURE computation only. NO imports, NO require, NO fetch/network, NO eval, NO Function(),',
+    '  NO document/window/DOM, NO process, NO timers, NO Date.now (deterministic: same input → same output).',
+    '- Only Math.*, Number.*, JSON.*, array/object literals and ordinary operators.',
+    '- Guard warm-up: for lookback N, emit null values for the first N-1 bars.',
+    '- Keep it under 60 lines. No comments needed.',
+    'Example (SMA 10): {"description":"Simple moving average of closes over 10 bars","pane":"overlay",',
+    ' "style":{"kind":"line","color":"#0052ff"},"code":"(candles) => { const out = []; let sum = 0; for (let i = 0; i < candles.length; i++) { sum += candles[i].close; if (i >= 10) sum -= candles[i-10].close; out.push({ time: candles[i].time, value: i >= 9 ? sum / 10 : null }); } return out; }"}',
+  ].join('\n');
+
+  let text, modelUsed, usage;
+  try {
+    const out = await callOpenRouterChat(
+      [{ role: 'system', content: system }, { role: 'user', content: description }],
+      apiKey,
+      process.env.OPENROUTER_MODEL || DEFAULT_MODEL,
+      svcLog,
+      { temperature: 0.1, maxTokens: 1200, timeoutMs: 60_000, meta: { symbol: null, context: 'indicator' } }
+    );
+    text = out.text; modelUsed = out.modelUsed; usage = out.usage;
+  } catch (err) {
+    svcLog.warn({ msg: `generate-indicator: OpenRouter call failed: ${err.message}` });
+    return reply.send({ ok: false, stage: 'llm', error: `the AI model could not be reached: ${err.message}` });
+  }
+
+  // Parse the JSON the prompt demanded; fall back to a fenced-code extraction.
+  let parsed = null, parseError = '';
+  try {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) parsed = JSON.parse(text.slice(start, end + 1));
+  } catch (err) { parseError = err.message; }
+  if (!parsed || typeof parsed !== 'object') {
+    // Maybe the model answered with a bare function — accept it with defaults.
+    const fence = /```(?:javascript|js)?\s*([\s\S]*?)```/.exec(text);
+    const bare = fence ? fence[1].trim() : text.trim();
+    if (/^\(?\s*(candles|bars|data)?\s*\)?\s*=>/.test(bare) || /^function\b/.test(bare)) {
+      parsed = { description, pane: 'overlay', style: { kind: 'line', color: '#0052ff' }, code: bare };
+    } else {
+      return reply.send({ ok: false, stage: 'parse', error: `the model did not return a usable indicator (JSON parse failed: ${parseError || 'no JSON found'})`, raw: text.slice(0, 500) });
+    }
+  }
+
+  const code = String(parsed.code || '');
+  const pane = parsed.pane === 'separate' ? 'separate' : 'overlay';
+  const styleIn = parsed.style && typeof parsed.style === 'object' ? parsed.style : {};
+  const kind = ['line', 'circles', 'histogram'].includes(styleIn.kind) ? styleIn.kind : 'line';
+  const color = typeof styleIn.color === 'string' && /^#[0-9a-f]{6}$/i.test(styleIn.color) ? styleIn.color : '#0052ff';
+  const oneLine = String(parsed.description || description).trim().slice(0, 140);
+
+  const dry = runIndicatorDryRun(code);
+  if (!dry.ok) {
+    // The fix-loop input: the model's code + the exact failure, never executed client-side.
+    return reply.send({ ok: false, stage: dry.stage, error: dry.error, code, description: oneLine, pane, style: { kind, color }, model: modelUsed });
+  }
+  svcLog.info({ msg: 'generate-indicator ok', model: modelUsed, points: dry.points, ms: dry.ms });
+  return reply.send({
+    ok: true,
+    description: oneLine,
+    pane,
+    style: { kind, color },
+    code,
+    dryRun: { points: dry.points, ms: dry.ms },
+    model: modelUsed,
+    usage,
+  });
 });
 
 // POST /usage-record — cache-hit bookkeeping from svc-verdict. When a verdict

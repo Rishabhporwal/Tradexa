@@ -1,11 +1,12 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
-import { Star, Bell, Trash2, RefreshCw, TrendingUp, TrendingDown, Minus, Plus, CheckCheck, Clock, CalendarClock } from 'lucide-react';
+import { Star, Bell, Trash2, RefreshCw, TrendingUp, TrendingDown, Minus, Plus, CheckCheck, Clock, CalendarClock, Terminal } from 'lucide-react';
 
 interface WatchedSymbol {
   symbol: string;
   addedAt: number;
+  notifyTradable?: boolean;
   lastVerdict: { action: string; confidence: number; price: number; checkedAt: number } | null;
 }
 
@@ -20,6 +21,21 @@ interface AlertItem {
   createdAt: number;
   seen: boolean;
 }
+
+interface ScriptAlert {
+  id: number;
+  symbol: string;
+  expression: string;
+  createdAt: number;
+  fired: boolean;
+}
+
+/** Whitelisted identifiers a script-condition expression may reference. */
+const SCRIPT_IDENTIFIERS = [
+  'close', 'open', 'high', 'low', 'volume',
+  'rsi14', 'rsi21', 'sma20', 'sma50', 'ema21', 'atr14',
+  'prev_close', 'pct_chg_5d', 'pct_chg_21d',
+];
 
 const ACTION_STYLES: Record<string, { text: string; bg: string; label: string; Icon: any }> = {
   BUY: { text: 'text-emerald-600', bg: 'bg-emerald-50 border-emerald-200', label: 'Buy', Icon: TrendingUp },
@@ -58,9 +74,22 @@ export function WatchlistView({ onSelectSymbol }: { onSelectSymbol: (sym: string
   const [checking, setChecking] = useState(false);
   const [earningsMap, setEarningsMap] = useState<Record<string, { earningsDate: string | null; daysUntil: number | null }>>({});
 
+  // ---- Script alerts -----------------------------------------------------------
+  const [scriptAlerts, setScriptAlerts] = useState<ScriptAlert[]>([]);
+  const [showScriptForm, setShowScriptForm] = useState(false);
+  const [scriptSymbol, setScriptSymbol] = useState('');
+  const [scriptExpression, setScriptExpression] = useState('');
+  const [scriptSaving, setScriptSaving] = useState(false);
+  const [scriptError, setScriptError] = useState<string | null>(null);
+  const [scriptNotice, setScriptNotice] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const [wlRes, alRes] = await Promise.all([fetch('/api/watchlist'), fetch('/api/alerts')]);
+      const [wlRes, alRes, scriptRes] = await Promise.all([
+        fetch('/api/watchlist'),
+        fetch('/api/alerts'),
+        fetch('/api/alerts/script'),
+      ]);
       if (wlRes.ok) {
         const data = await wlRes.json();
         setSymbols(data.symbols || []);
@@ -69,6 +98,10 @@ export function WatchlistView({ onSelectSymbol }: { onSelectSymbol: (sym: string
         const data = await alRes.json();
         setAlerts(data.alerts || []);
         setUnseenCount(data.unseenCount || 0);
+      }
+      if (scriptRes.ok) {
+        const data = await scriptRes.json();
+        setScriptAlerts(data.scriptAlerts || []);
       }
       setError(null);
     } catch (e) {
@@ -145,7 +178,7 @@ export function WatchlistView({ onSelectSymbol }: { onSelectSymbol: (sym: string
   };
 
   const markAllSeen = async () => {
-    const ids = alerts.filter((a) => !a.seen).map((a) => a.id);
+    const ids = alerts.filter((a) => !a.seen).map((a) => (a.id));
     if (!ids.length) return;
     await fetch('/api/alerts/seen', {
       method: 'POST',
@@ -154,6 +187,48 @@ export function WatchlistView({ onSelectSymbol }: { onSelectSymbol: (sym: string
     });
     setAlerts((prev) => prev.map((a) => (ids.includes(a.id) ? { ...a, seen: true } : a)));
     setUnseenCount(0);
+  };
+
+  const addScriptAlert = async () => {
+    const sym = scriptSymbol.trim().toUpperCase();
+    const expr = scriptExpression.trim();
+    if (!sym || !expr) {
+      setScriptError('Pick a symbol and write a condition.');
+      return;
+    }
+    setScriptSaving(true);
+    setScriptError(null);
+    setScriptNotice(null);
+    try {
+      const res = await fetch('/api/alerts/script', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ symbol: sym, expression: expr }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setScriptAlerts(data.scriptAlerts || []);
+        setScriptExpression('');
+        const dry = data.dryRun || {};
+        setScriptNotice(
+          `Saved. Dry-run against the latest ${sym} candles: ${dry.value ? 'condition is TRUE right now' : 'condition is false right now'}${dry.incomplete ? ` (not enough history for: ${dry.incomplete.join(', ')})` : ''}. It re-checks every 5 minutes.`
+        );
+      } else {
+        setScriptError(data.error || `Could not save the alert (HTTP ${res.status})`);
+      }
+    } catch {
+      setScriptError('Could not reach the alert service.');
+    } finally {
+      setScriptSaving(false);
+    }
+  };
+
+  const deleteScriptAlert = async (id: number) => {
+    const res = await fetch(`/api/alerts/script/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      const data = await res.json();
+      setScriptAlerts(data.scriptAlerts || []);
+    }
   };
 
   return (
@@ -203,6 +278,80 @@ export function WatchlistView({ onSelectSymbol }: { onSelectSymbol: (sym: string
           </button>
         </div>
         {error && <p className="mt-2 text-xs text-rose-600">{error}</p>}
+
+        {/* Script-condition alerts */}
+        <div className="mt-5 pt-4 border-t border-slate-200">
+          <button
+            onClick={() => setShowScriptForm(!showScriptForm)}
+            className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 hover:text-accent transition"
+          >
+            <Terminal className="h-4 w-4 text-violet-600" />
+            Add script alert
+            <span className="text-xs font-normal text-muted">— a condition over price & indicators, checked every 5 minutes</span>
+          </button>
+          {showScriptForm && (
+            <div className="mt-3 space-y-2.5">
+              <div className="flex flex-wrap gap-2 max-w-2xl">
+                <input
+                  value={scriptSymbol}
+                  onChange={(e) => setScriptSymbol(e.target.value.toUpperCase())}
+                  placeholder="SYMBOL — e.g. AAPL"
+                  maxLength={10}
+                  className="w-44 bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono text-slate-900 placeholder:text-muted focus:outline-none focus:border-accent"
+                />
+                <input
+                  value={scriptExpression}
+                  onChange={(e) => setScriptExpression(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && addScriptAlert()}
+                  placeholder="Condition — e.g. rsi14 < 30 && close > sma50"
+                  maxLength={240}
+                  className="flex-1 min-w-[280px] bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono text-slate-900 placeholder:text-muted focus:outline-none focus:border-accent"
+                />
+                <button
+                  onClick={addScriptAlert}
+                  disabled={scriptSaving || !scriptSymbol.trim() || !scriptExpression.trim()}
+                  className="inline-flex items-center gap-1 px-4 py-2 rounded-lg bg-accent border border-accent text-white text-sm font-semibold hover:bg-accent-hover transition disabled:opacity-40"
+                >
+                  <Bell className="h-4 w-4" /> {scriptSaving ? 'Validating…' : 'Save alert'}
+                </button>
+              </div>
+              {/* Allowed-identifier hint chips — click to insert at the end */}
+              <div className="flex flex-wrap gap-1.5 max-w-2xl">
+                {SCRIPT_IDENTIFIERS.map((id) => (
+                  <button
+                    key={id}
+                    onClick={() => setScriptExpression((prev) => (prev ? `${prev.trimEnd()} ${id}` : id))}
+                    title={`Insert ${id}`}
+                    className="px-2 py-0.5 rounded-md bg-violet-50 hover:bg-violet-100 border border-violet-200 text-violet-700 font-mono text-xs transition"
+                  >
+                    {id}
+                  </button>
+                ))}
+                <span className="px-2 py-0.5 text-xs text-muted font-mono self-center">{'operators: < > <= >= == != && || ! ( ) + - * / numbers'}</span>
+              </div>
+              {scriptError && <p className="text-xs text-rose-600">{scriptError}</p>}
+              {scriptNotice && <p className="text-xs text-emerald-600">{scriptNotice}</p>}
+              {scriptAlerts.length > 0 && (
+                <div className="space-y-1.5 max-w-2xl">
+                  {scriptAlerts.map((sa) => (
+                    <div key={sa.id} className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-sm group">
+                      <span className="font-mono font-bold text-slate-900 w-16">{sa.symbol}</span>
+                      <span className="font-mono text-slate-700 flex-1 truncate">{sa.expression}</span>
+                      {sa.fired && <span className="text-xs font-semibold text-violet-600">fired — re-arms when condition goes false</span>}
+                      <button
+                        onClick={() => deleteScriptAlert(sa.id)}
+                        title="Delete script alert"
+                        className="opacity-0 group-hover:opacity-100 transition text-muted hover:text-rose-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {loading ? (
@@ -292,16 +441,24 @@ export function WatchlistView({ onSelectSymbol }: { onSelectSymbol: (sym: string
               <div className="glass-panel rounded-2xl divide-y divide-slate-200">
                 {alerts.map((a) => {
                   const tint = !a.seen
-                    ? a.kind === 'pin_at_risk' ? 'bg-rose-50' : a.kind === 'became_tradable' ? 'bg-emerald-50' : 'bg-surface'
+                    ? a.kind === 'pin_at_risk' ? 'bg-rose-50' : a.kind === 'became_tradable' ? 'bg-emerald-50' : a.kind === 'script' ? 'bg-violet-50' : 'bg-surface'
                     : '';
-                  const dot = a.kind === 'pin_at_risk' ? 'bg-rose-400' : a.kind === 'became_tradable' ? 'bg-emerald-400' : 'bg-slate-400';
+                  const dot = a.kind === 'pin_at_risk' ? 'bg-rose-400' : a.kind === 'became_tradable' ? 'bg-emerald-400' : a.kind === 'script' ? 'bg-violet-400' : 'bg-slate-400';
                   return (
                   <div key={a.id} className={`p-4 flex items-center gap-4 flex-wrap ${tint}`}>
                     {!a.seen && <span className={`h-2 w-2 rounded-full shrink-0 ${dot}`} title="New" />}
                     <button onClick={() => onSelectSymbol(a.symbol)} className="font-bold text-slate-900 hover:text-accent">
                       {a.symbol}
                     </button>
-                    {a.kind === 'pin_at_risk' ? (
+                    {a.kind === 'script' ? (
+                      <>
+                        <span className="text-xs font-semibold text-violet-600 bg-violet-50 border border-violet-200 rounded-full px-2 py-0.5">
+                          script condition met
+                        </span>
+                        <span className="text-xs text-slate-700 font-mono">{a.toAction}</span>
+                        {a.price != null && <span className="text-xs text-muted">@ ${a.price?.toFixed(2)}</span>}
+                      </>
+                    ) : a.kind === 'pin_at_risk' ? (
                       <>
                         <span className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-full px-2 py-0.5">
                           position at risk — still holding
