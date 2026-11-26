@@ -3,7 +3,10 @@
 import React, { useState, useEffect } from 'react';
 import { AppShell } from '@/components/layout/Navbar';
 import { VerdictView } from '@/components/verdict/VerdictView';
+// Chart engine feature flag: Vela (default) or the legacy SVG chart. Set
+// NEXT_PUBLIC_CHART_ENGINE=svg for an instant revert; StockChart.tsx stays untouched.
 import { StockChart } from '@/components/charts/StockChart';
+import { VelaChart } from '@/components/charts/VelaChart';
 import { DailyReportView } from '@/components/daily/DailyReportView';
 import { FinancialsPanel } from '@/components/research/FinancialsPanel';
 import { FilingsPanel } from '@/components/research/FilingsPanel';
@@ -80,13 +83,20 @@ export default function Home() {
           <VerdictView symbol={selectedSymbol} />
         )}
 
-        {activeTab === 'chart' && (
-          <StockChart
-            symbol={selectedSymbol}
-            quote={currentQuote}
-            onRefresh={() => fetchCurrentQuote(selectedSymbol)}
-          />
-        )}
+        {activeTab === 'chart' &&
+          (process.env.NEXT_PUBLIC_CHART_ENGINE === 'svg' ? (
+            <StockChart
+              symbol={selectedSymbol}
+              quote={currentQuote}
+              onRefresh={() => fetchCurrentQuote(selectedSymbol)}
+            />
+          ) : (
+            <VelaChart
+              symbol={selectedSymbol}
+              quote={currentQuote}
+              onRefresh={() => fetchCurrentQuote(selectedSymbol)}
+            />
+          ))}
 
         {activeTab === 'daily' && (
           <DailyReportView

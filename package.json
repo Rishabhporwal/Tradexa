@@ -10,7 +10,7 @@
     "ingest:edgar": "node scripts/ingest-edgar.mjs",
     "ingest:edgar:all": "node scripts/ingest-edgar.mjs --all",
     "refresh:prices": "node scripts/refresh-prices.mjs",
- "refresh:prices:index": "node scripts/refresh-prices.mjs --index-universe",
+    "refresh:prices:index": "node scripts/refresh-prices.mjs --index-universe",
     "backtest": "node scripts/backtest-verdicts.mjs",
     "svc:start": "node services/run-all.mjs",
     "svc:stop": "node services/run-all.mjs stop",
@@ -31,6 +31,7 @@
   "type": "module",
   "dependencies": {
     "@duckdb/node-api": "^1.5.6-r.1",
+    "@luxalgo/vela": "0.10.19",
     "better-sqlite3": "^13.0.3",
     "clsx": "^2.1.1",
     "fastify": "^5.12.7",
